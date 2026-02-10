@@ -1,0 +1,221 @@
+ARG CUDA_VERSION=12.8.1
+
+ARG CONDA_ENV
+ARG PYTORCH_VER
+ARG TORCHAUDIO_VER
+ARG TORCHVISION_VER
+ARG EXTRA_INDEX
+
+FROM nvcr.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS base
+
+ENV DEBIAN_FRONTEND noninteractive
+ENV TZ=Asia/Shanghai
+
+ARG CONDA_DIR="/opt/miniconda3"
+
+# Set default shell
+SHELL ["/bin/bash", "-c"]
+
+##############################################################################
+# Temporary Installation Directory
+##############################################################################
+WORKDIR /workspace
+
+##############################################################################
+# Install Basic Utilities
+##############################################################################
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends apt-utils && \
+    echo "N" | apt-get install -y --no-install-recommends pkg-config && \
+    apt-get install -y --no-install-recommends \
+        autotools-dev \
+        build-essential \
+        ca-certificates ccache cmake curl \
+        emacs \
+        gcc git git-lfs g++ \
+        htop \
+        iftop iotop \
+        libcairo2-dev libfontconfig-dev libibverbs1 libibverbs-dev libnuma-dev libx11-dev lsb-release \
+        net-tools nfs-common ninja-build \
+        openssh-server openssh-client \
+        pdsh psmisc \
+        rsync \
+        screen software-properties-common sudo \
+        tmux tzdata \
+        unzip \
+        vim \
+        wget &&\
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+##############################################################################
+# Install Python
+##############################################################################
+ARG PYTHON_VERSION=3.10
+RUN add-apt-repository ppa:deadsnakes/ppa && \
+        apt-get update -y && \
+        apt-get install -y python${PYTHON_VERSION} python${PYTHON_VERSION}-dev python${PYTHON_VERSION}-venv && \
+        update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
+        update-alternatives --set python3 /usr/bin/python${PYTHON_VERSION} && \
+        ln -sf /usr/bin/python${PYTHON_VERSION}-config /usr/bin/python3-config && \
+        ln -s /usr/bin/python3 /usr/bin/python && \
+        apt install python3-distutils python3-pip -y && \
+        apt-get clean && \
+        rm -rf /var/lib/apt/lists/* && \
+        python -m ensurepip --upgrade && \
+        python -m pip install --upgrade setuptools && \
+        rm -r /usr/lib/python3/dist-packages/blinker && \
+        rm /usr/lib/python3/dist-packages/blinker-1.4.egg-info
+
+# ##############################################################################
+# # OPENMPI
+# ##############################################################################
+# ENV OPENMPI_BASEVERSION=4.1
+# ENV OPENMPI_VERSION=${OPENMPI_BASEVERSION}.6
+# RUN cd ${STAGE_DIR} && \
+#         wget -q -O - https://download.open-mpi.org/release/open-mpi/v${OPENMPI_BASEVERSION}/openmpi-${OPENMPI_VERSION}.tar.gz | tar xzf - && \
+#         cd openmpi-${OPENMPI_VERSION} && \
+#         ./configure --prefix=/usr/local/openmpi-${OPENMPI_VERSION} && \
+#         make -j"$(nproc)" install && \
+#         ln -s /usr/local/openmpi-${OPENMPI_VERSION} /usr/local/mpi && \
+#         # Sanity check:
+#         test -f /usr/local/mpi/bin/mpic++ && \
+#         cd .. && \
+#         rm -r openmpi-${OPENMPI_VERSION}
+# ENV PATH=/usr/local/mpi/bin:${PATH} \
+#         LD_LIBRARY_PATH=/usr/local/lib:/usr/local/mpi/lib:/usr/local/mpi/lib64:${LD_LIBRARY_PATH}
+# # Create a wrapper for OpenMPI to allow running as root by default
+# RUN mv /usr/local/mpi/bin/mpirun /usr/local/mpi/bin/mpirun.real && \
+#         echo '#!/bin/bash' > /usr/local/mpi/bin/mpirun && \
+#         echo 'mpirun.real --allow-run-as-root --prefix /usr/local/mpi "$@"' >> /usr/local/mpi/bin/mpirun && \
+#         chmod a+x /usr/local/mpi/bin/mpirun
+
+##############################################################################
+# Install Miniconda
+##############################################################################
+ARG CONDA_VERSION="25.11.1-1"
+RUN set -eux && \
+    PY_VER_SHORT=$(echo "${PYTHON_VERSION}" | tr -d '.') && \
+    CONDA_INSTALLER="Miniconda3-py${PY_VER_SHORT}_${CONDA_VERSION}-Linux-x86_64.sh" && \
+    CONDA_URL="https://repo.anaconda.com/miniconda/${CONDA_INSTALLER}" && \
+    mkdir -p ${CONDA_DIR} && \
+    wget --no-verbose --timeout=30 --tries=3 ${CONDA_URL} -O  ${CONDA_DIR}/miniconda.sh && \
+    bash ${CONDA_DIR}/miniconda.sh -b -u -p ${CONDA_DIR} && \
+    rm -rf ${CONDA_DIR}/miniconda.sh && \
+    ${CONDA_DIR}/bin/conda init bash && \
+    ${CONDA_DIR}/bin/conda config --set auto_activate_base false && \
+    ${CONDA_DIR}/bin/conda config --set default_python ${PYTHON_VERSION} && \
+    ${CONDA_DIR}/bin/conda clean -afy
+
+##############################################################################
+# Create a conda environment
+##############################################################################
+ARG CONDA_ENV="flagscale-train"
+ARG PYTORCH_VER="2.7.1+cu128"
+ARG TORCHAUDIO_VER="2.7.1+cu128"
+ARG TORCHVISION_VER="0.22.1+cu128"
+ARG EXTRA_INDEX="https://download.pytorch.org/whl/cu128"
+
+# Load conda environment
+RUN /bin/bash ${CONDA_DIR}/etc/profile.d/conda.sh && \
+    # Accept the TOS from the main channel
+    ${CONDA_DIR}/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main && \
+    # Accept the TOS from the r channel
+    ${CONDA_DIR}/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+
+RUN ${CONDA_DIR}/bin/conda create --name ${CONDA_ENV} python==${PYTHON_VERSION} -y && \
+    source ${CONDA_DIR}/bin/activate ${CONDA_ENV} && \
+    pip install \
+        torch==$PYTORCH_VER \
+        torchaudio==$TORCHAUDIO_VER \
+        torchvision==$TORCHVISION_VER \
+        --extra-index-url $EXTRA_INDEX &&\
+    pip cache purge && \
+    ${CONDA_DIR}/bin/conda clean -afy && \
+    echo "conda activate ${CONDA_ENV}" >> ~/.bashrc
+
+##############################################################################
+# FlagScale Inference: Base Environment Installation Guide
+##############################################################################
+FROM base AS build-inference-env
+
+##############################################################################
+# Clone FlagScale
+##############################################################################
+ARG FLAGSCALE_REPO=https://github.com/flagos-ai/FlagScale.git
+ARG FLAGSCALE_BRANCH=main
+ARG FLAGSCALE_COMMIT=HEAD
+RUN git clone -b ${FLAGSCALE_BRANCH} ${FLAGSCALE_REPO} || \
+    { echo "Error: Failed to clone the repository or the branch IMAGE_250515 does not exist."; exit 1; } && \
+    cd FlagScale && \
+    git checkout ${FLAGSCALE_COMMIT} || \
+    { echo "Error: Failed to checkout commit ${FLAGSCALE_COMMIT}. Please ensure the commit ID is correct and exists in the repository."; exit 1; } && \
+    git clone https://github.com/flagos-ai/vllm-FL.git && \
+    cd vllm-FL && pip install . && \
+    cd /workspace && rm -rf ./* && \
+    pip cache purge
+
+# inference-host_0_localhost_run.sh 之前
+RUN pip install hydra-core pandas
+
+# inference-host_0_localhost_run.sh 之后
+RUN pip install pytest transformers==4.57.1
+
+# vllm 依赖
+# pip install -r requirements/build.txt 
+# pip install -r requirements/cuda.txt 
+# pip install -vvv . --no-build-isolation
+
+# pip install pytest tblib
+# .github/workflows/async_engine_inputs_utils_tests.yml
+#   pip install librosa
+# .github/workflows/entrypoints_integration_llm.yml
+#   pip install lm_eval pytest-asyncio
+# .github/workflows/entrypoints_intergration_apiserver.yml
+#   pip install matplotlib
+
+
+##############################################################################
+# FlagScale Train: Base Environment Installation Guide
+##############################################################################
+FROM base AS build-train-env
+
+##############################################################################
+# Install cuDNN (NVIDIA CUDA Deep Neural Network library)
+##############################################################################
+ARG CUDNN_VERSION=9.7.1
+RUN cd ${STAGE_DIR} && \
+        CUDNN_MAJOR=$(echo "${CUDNN_VERSION}" | cut -d. -f1) && \
+        CUDNN_MINOR=$(echo "${CUDNN_VERSION}" | cut -d. -f2) && \
+        CUDA_MAJOR=$(echo "${CUDA_VERSION}" | cut -d. -f1) && \
+        CUDA_MINOR=$(echo "${CUDA_VERSION}" | cut -d. -f2) && \
+        wget https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-${CUDNN_VERSION}.26_cuda${CUDA_MAJOR}-archive.tar.xz && \
+        tar -xJvf cudnn-linux-x86_64-${CUDNN_VERSION}.26_cuda12-archive.tar.xz && \
+        mkdir -p /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/include && \
+        mkdir -p /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/lib64 && \
+        cp cudnn-*-archive/include/cudnn*.h /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/include/ && \
+        cp -P cudnn-*-archive/lib/libcudnn* /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/lib64/ && \
+        chmod a+r /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/include/cudnn*.h /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/lib64/libcudnn* && \
+        echo "export PATH=/usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/bin:\$PATH" >> ~/.bashrc && \
+        echo "export LD_LIBRARY_PATH=/usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/lib64:\$LD_LIBRARY_PATH" >> ~/.bashrc && \
+        cat /usr/local/cuda-${CUDA_MAJOR}.${CUDA_MINOR}/include/cudnn_version.h | grep CUDNN_MAJOR -A 2
+
+##############################################################################
+# Clone FlagScale
+##############################################################################
+ARG FLAGSCALE_REPO=https://github.com/flagos-ai/FlagScale.git
+ARG FLAGSCALE_BRANCH=main
+ARG FLAGSCALE_COMMIT=HEAD
+RUN git clone -b ${FLAGSCALE_BRANCH} ${FLAGSCALE_REPO} || \
+    { echo "Error: Failed to clone the repository or the branch IMAGE_250515 does not exist."; exit 1; } && \
+    cd FlagScale && \
+    git checkout ${FLAGSCALE_COMMIT} || \
+    { echo "Error: Failed to checkout commit ${FLAGSCALE_COMMIT}. Please ensure the commit ID is correct and exists in the repository."; exit 1; } && \
+    git clone https://github.com/flagos-ai/TransformerEngine-FL.git && \
+    cd Megatron-LM-FL && pip install . && \
+    cd /workspace && rm -rf ./* && \
+    pip cache purge
+
+# Meg
+# pip install pytest omegaconf aiohttp tqdm pydantic hydra-core click
+# pip install requests six regex
